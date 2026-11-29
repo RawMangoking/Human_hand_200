@@ -2863,3 +2863,55 @@ python run_all.py --runs-dir runs_v5 --seeds 5 --iters 300 --handle-iters 600 --
 The v5 rule "world geoms collide with the hand only" did not catch it because the exported leaf's contype includes bit 2. Fix: world geoms get their **own bit 4**, which only the hand carries (hand contype 2|4 = 6, world contype 0 / conaffinity 4) — no door part can match it, whatever bits the exporter used. Test: "a lowered door does not rest on the ground". Stand-in with a ground plane and a leaf with contype 3: 4 leaf–ground contacts before, 0 after; the hand is still stopped by the ground.
 
 **Door stage: catch the handle and push** (default again). Watching the palm push, its fingers poked the handle's rose instead of catching the handle; the v4 catch-and-push had 0 % forearm on the real door, and its only failure (the low door) was the ground. Stand-in with ground: 12/12 on nominal, in_dist_2, handle_low, turned_door, hard_combo, shifted_side — forearm 0 % every time. The palm push stays as an option (`env.door_variant = "palm"`); the door stage keeps the v5 arm-rotation and wrist channels so RL can use them.
+
+
+# 47. Long runs safely (overnight, several nights)
+
+| Feature | How |
+|---|---|
+| **Checkpoints** | training saves its full state every 5 iterations (policy, normalisation, iteration, best, RNG state); a stopped training step continues exactly where it stopped (tested: an interrupted + resumed run gives a bit-for-bit identical policy) |
+| **Clean stop** | `python run_all.py --stop` (or a file `STOP` in the folder): stops at the next checkpoint, nothing lost. `--stop-at 07:30` stops by itself at that time |
+| **One run at a time** | `run_all.lock`: a second copy refuses to start (two copies = double memory) |
+| **Keeps Windows awake** | while running (released at the end; `--allow-sleep` to disable). Sleep/hibernate only pause anyway |
+| **Hang watchdog** | rollouts that take > 30 min (a worker died, e.g. out of memory) raise an error; the step is retried from its checkpoint with half the workers |
+| **Out of memory** | the step is retried with half the workers (16 -> 8 -> 4), kept for the rest of the run |
+| **Dependencies** | a step that is redone makes every later step of that seed redo too; a failed step stops that seed (no building on a broken policy); evaluations older than their training are redone |
+| **`--status`** | finished steps, the current step and iteration, estimated hours / nights left |
+| **Other computers** | runs trained elsewhere (e.g. a cloud server) replay with this computer's model files |
+
+Nightly routine:
+
+```powershell
+cd "C:\Users\naren\Documents\Capstone\Human_Hand_200mm\sw2+mujoko+python"
+Start-Process python -ArgumentList "run_all.py --runs-dir runs_v5 --no-baselines --seeds 5 --iters 300 --handle-iters 600 --dirs 48 --pool-episodes 400 --eval-episodes 20 --train-eval-episodes 30 --stop-at 07:30" -WindowStyle Hidden
+python run_all.py --runs-dir runs_v5 --no-baselines --seeds 5 --status        # any time
+python run_all.py --stop                                                       # stop early, cleanly
+```
+
+
+# 48. v6: the actuation sweep and the hand-over fix
+
+**Research question (new headline): how few finger motors does a human-like hand need to open doors it has never seen?**
+
+Six finger-motor schemes, from every joint down to a gripper (`--action-mode`, the wrist's 2 motors are extra in all):
+
+| scheme | finger motors | what moves together |
+|---|:-:|---|
+| `full` | 16 | every joint on its own |
+| `design` | 10 | the planned hand: index 3, thumb 4, middle + ring + little joint by joint 3 |
+| `linked` | 7 | design + each finger's two outer joints on one motor (index 2, thumb 3, middle/ring/little 2) |
+| `fingers` | 6 | one curl per finger (4), thumb curl, thumb base |
+| `synergy` | 4 | index, middle/ring/little, thumb, thumb base |
+| `gripper` | 2 | all four fingers, the whole thumb |
+
+`run_all.py --sweep` trains the HANDLE stage with each scheme on randomized doors, from the same reach end states, and tests it on the unseen doors. The report gets a table (success, grasped share, steps to 80 %) and names the fewest motors that are not clearly worse than the best (bootstrap over the unseen doors). `--sweep-init clone` (default) starts from the hand-written grip, `scratch` from nothing, `both` runs both. Limit to state: the hand-written grip closes all fingers together, so cloned runs all start from the same motion; and the simulation couples joints rigidly, while real underactuated fingers adapt to the object.
+
+**Hand-over fix.** In design mode the door stage's `grip` restarted from an open hand: at the switch from handle to door the first grip action moved fully closed fingers from 90 deg to 9 deg, so the hand let go of the lever (v2-v5 chained runs). Now `grip` continues from where the fingers are (`grip_sync`). Runs trained before v6 have no such key and load with the old behaviour, so their numbers stay reproducible; do not mix old and new runs in one runs folder.
+
+**Other additions:** `--only-seeds N ...` (one seed per computer, copy the run folders together, then `experiment.py report`), `--no-grasp-rule` (only the grasp rule off, for the grasp rule x randomization comparison in a second runs folder), a `grasped` column in every evaluation, test group `sweep` (8 checks).
+
+```powershell
+# one seed per computer (seed 0 here; 1 and 2 on the others), nights only
+Start-Process python -ArgumentList "run_all.py --runs-dir runs_v6 --conditions random --only-seeds 0 --iters 300 --handle-iters 600 --dirs 48 --pool-episodes 400 --eval-episodes 20 --train-eval-episodes 30 --no-baselines --sweep --stop-at 07:30" -WindowStyle Hidden
+python experiment.py report --runs runs_v6 --out results_runs_v6       # after copying all seeds into runs_v6
+```
