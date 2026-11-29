@@ -60,7 +60,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--test-door", default=None, help="one of the test doors, e.g. handle_low, in_dist_2, turned_door")
     ap.add_argument("--policy", default="scripted", help="'scripted' or a run directory (a trained policy)")
-    ap.add_argument("--action-mode", choices=["synergy", "design", "full"], default="design")
+    ap.add_argument("--action-mode", choices=list(DoorEnv.MODES), default="design")
     ap.add_argument("--every", type=int, default=5)
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--door-contacts", action="store_true",

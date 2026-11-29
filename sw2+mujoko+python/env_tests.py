@@ -608,6 +608,65 @@ def t_skills(H, D):
            f"observation {old.observation_space.shape[0]} (old) vs {env.observation_space.shape[0]} (skills)")
 
 
+def t_sweep(H, D):
+    print("\n== ACTUATION SWEEP (v6): from every finger joint on its own motor down to a 2-motor gripper")
+    from door_env import scripted_action, pick_scripted_variant, _close
+    envs = {mode: DoorEnv(task="handle", hand_path=H, door_path=D, action_mode=mode, randomize=False)
+            for mode in DoorEnv.MODES}
+    counts = [envs[mode].finger_motors for mode in DoorEnv.MODES]
+    report("sweep", "finger motors fall from scheme to scheme", all(a > b for a, b in zip(counts, counts[1:])),
+           ", ".join(f"{mode} {n}" for mode, n in zip(DoorEnv.MODES, counts)) + " (the wrist's motors not counted)")
+    for mode in ("linked", "fingers", "gripper"):
+        env = envs[mode]
+        bad = []
+        for k, names in enumerate(env.couple):
+            env.reset(seed=0)
+            t0 = dict(env._target)
+            v = np.zeros(env.sizes["cpl"])
+            v[k] = 1.0
+            for _ in range(3):
+                env.step(act(env, cpl=v))
+            moved = sorted(n for n in env._target if abs(env._target[n] - t0[n]) > 1e-6)
+            if moved != sorted(names):
+                bad.append(k)
+        every = sorted(n for c in env.couple for n in c)
+        report("sweep", f"{mode}: each motor moves only its own joints", not bad and len(every) == len(set(every)),
+               f"{len(env.couple)} motors drive {len(every)} joints" + (f"; wrong: motors {bad}" if bad else "")
+               + f"; handle stage {env.action_space.shape[0]} actions")
+    # the hand-written grip works with every scheme (it closes all fingers together), so each can be cloned
+    probe = DoorEnv(task="handle", hand_path=H, door_path=D)
+    pick_scripted_variant(probe)
+    for mode in ("linked", "fingers", "gripper"):
+        env = DoorEnv(task="handle", hand_path=H, door_path=D, action_mode=mode)
+        env.scripted_variant = probe.scripted_variant
+        ok = g = 0
+        for sd in range(3):
+            env.reset(seed=sd)
+            done = False
+            while not done:
+                _, _, term, trunc, info = env.step(scripted_action(env))
+                g += bool(info.get("grasped", False))
+                done = term or trunc
+            ok += info["success"]
+        report("sweep", f"{mode:<8} handle solvable (scripted)", ok >= 1,
+               f"{ok}/3 episodes with {env.finger_motors} finger motors, {g} grasped steps")
+    # hand-over handle -> door: the door stage's grip continues from where the fingers are
+    out = {}
+    for sync in (True, False):
+        env = DoorEnv(task="handle", hand_path=H, door_path=D, action_mode="design", randomize=False, grip_sync=sync)
+        env.reset(seed=0)
+        for _ in range(10):
+            env.step(act(env, **_close(env, 1.0)))
+        j = env.groups["index"][0]
+        before = env._target[j]
+        env.switch_task("door")
+        env.step(act(env, grip=1.0))
+        out[sync] = (math.degrees(before), math.degrees(env._target[j]))
+    report("sweep", "hand-over to the door stage keeps the grip", abs(out[True][1] - out[True][0]) < 10,
+           f"index knuckle target {out[True][0]:.0f} -> {out[True][1]:.0f} deg at the first door-stage action "
+           f"(v1-v5 behaviour, kept for old runs: {out[False][0]:.0f} -> {out[False][1]:.0f} deg = the hand let go)")
+
+
 def t_chain(H, D):
     print("\n== CHAINING THE MODULAR POLICIES (scripted)")
     from door_env import scripted_action, pick_scripted_variant
@@ -722,7 +781,7 @@ def t_bc(H, D):
 
 GROUPS = dict(info=t_info, start=t_start, collisions=t_collisions, latch=t_latch, actions=t_actions,
               obs=t_obs, reward=t_reward, random=t_random, modes=t_modes, design=t_design, skills=t_skills,
-              chain=t_chain,
+              sweep=t_sweep, chain=t_chain,
               doors=t_doors,
               speed=t_speed, learn=t_learn, bc=t_bc)
 

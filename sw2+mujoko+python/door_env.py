@@ -45,6 +45,9 @@ floor. --self-collision makes the hand collide with itself too; --no-hand-door-c
 
 ACTION MODES: synergy (curl per finger group; mrp = 1 action), design (the planned hardware: index 3 and thumb 4
 independent joints, middle + ring + little coupled joint by joint = 3 actions), full (every joint its own action).
+ACTUATION SWEEP (v6) - finger motors, from every joint down to a gripper (the wrist's 2 are extra in all of them):
+  full 16 | design 10 | linked 7 (design + each finger's 2 outer joints on one motor) | fingers 6 (one curl per
+  finger, thumb curl + thumb base) | synergy 4 | gripper 2 (all four fingers, thumb).  DoorEnv.MODES lists them.
 
   arm_pos : target moves up to 1 cm per step        arm_rot : up to 3 deg per step (world x, y, z)
   wrist   : flexion, tilt          index / mrp / thumb / opp / grip : finger curl
@@ -532,6 +535,13 @@ class DoorEnv(gym.Env):
         "door": ["arm_pos", "grip"],
         "full": ["arm_pos", "arm_rot", "wrist", "index_j", "thumb_j", "mrp_j"],
     }
+    TASKS_COUPLED = {                           # action_mode linked / fingers / gripper: one "cpl" action per MOTOR,
+        "reach": ["arm_pos", "arm_rot"],        # each driving the joints coupled to it (see _coupling)
+        "handle": ["arm_pos", "arm_rot", "wrist", "cpl"],
+        "door": ["arm_pos", "grip"],
+        "full": ["arm_pos", "arm_rot", "wrist", "cpl"],
+    }
+    MODES = ("full", "design", "linked", "fingers", "synergy", "gripper")     # most -> fewest finger motors
     MAX_STEPS = {"reach": 250, "handle": 250, "door": 250, "full": 600}
     SIZES = {"arm_pos": 3, "arm_rot": 3, "wrist": 2, "index": 1, "mrp": 1, "thumb": 1, "opp": 1, "grip": 1}
     LEASH = 0.02             # m: how far the arm target may run ahead of the arm
@@ -556,9 +566,13 @@ class DoorEnv(gym.Env):
                  randomize_physics=False, physics=None, physics_ranges=None,
                  action_mode="synergy", obs_noise=0.0, start_states=None, door_side="auto", arm_tilt="auto", start_mix=0.5,
                  grasp_required=True, palm_push=True, grasp_fingers=2, grasp_opposition_deg=100.0,
-                 door_wrist=True):
+                 door_wrist=True, grip_sync=True):
         assert task in self.TASKS, f"task must be one of {list(self.TASKS)}"
-        assert action_mode in ("synergy", "full", "design"), "action_mode must be 'synergy', 'full' or 'design'"
+        assert action_mode in self.MODES, f"action_mode must be one of {self.MODES}"
+        # v6: the door stage's 'grip' continues from where the fingers ARE. Before, in design mode it restarted
+        # from an open hand, so the first grip action after the handle stage let go of the lever (old runs load
+        # with grip_sync=False and behave as they were trained)
+        self.grip_sync = bool(grip_sync)
         self.task, self.render_mode, self.randomize = task, render_mode, randomize
         self.action_mode, self.obs_noise, self.start_states = action_mode, float(obs_noise), start_states
         self.start_mix = start_mix                              # share of episodes started from the pool
@@ -647,8 +661,10 @@ class DoorEnv(gym.Env):
         self.joint_names = list(self.hj)
         self.thumb_joints = list(f.get("thumb", [])) + [j for j in self.hcfg.get("spread", []) if j in self.hj]
         self.mrp_fingers = [f.get(k, []) for k in ("middle", "ring", "pinky")]
+        self.couple = self._coupling(action_mode, f)
         self.sizes = dict(self.SIZES, joints=len(self.joint_names), index_j=len(f.get("index", [])),
-                          thumb_j=len(self.thumb_joints), mrp_j=max((len(x) for x in self.mrp_fingers), default=0))
+                          thumb_j=len(self.thumb_joints), mrp_j=max((len(x) for x in self.mrp_fingers), default=0),
+                          cpl=len(self.couple))
         self._target = {n: self._home(n) for n in self.hj}
         self._curl = {g: 0.0 for g in ("index", "mrp", "thumb", "opp")}
         self._wpos = [0.0 for _ in self.wrist]
@@ -732,10 +748,46 @@ class DoorEnv(gym.Env):
                 return self.arm_tilt, mg
         return best
 
+    # ---- actuation sweep: which joints each motor drives
+    def _coupling(self, mode, f):
+        """-> list of joint lists, one per motor, for the coupled modes (empty for synergy / design / full).
+        A finger's joints are ordered knuckle -> tip; the thumb's are base, knuckle, tip (+ its sideways joint)."""
+        fingers = [f.get(k, []) for k in ("index", "middle", "ring", "pinky")]
+        thumb = list(f.get("thumb", []))
+        side = [j for j in self.hcfg.get("spread", []) if j in self.hj]          # thumb sideways joint(s)
+        if mode == "linked":           # design + the two outer joints of every finger on one motor (as in many hands)
+            idx, mrl = fingers[0], fingers[1:]
+            out = [idx[:1], idx[1:]]                                             # index: knuckle | middle + tip
+            out += [thumb[:1]] + [[j] for j in side] + [thumb[1:]]               # thumb: base | sideways | knuckle + tip
+            out += [[x[0] for x in mrl if x], [j for x in mrl for j in x[1:]]]   # middle+ring+little: knuckles | rest
+        elif mode == "fingers":        # one curl per finger; thumb curl + thumb base (sideways joint held)
+            out = [list(x) for x in fingers] + [thumb[1:], thumb[:1]]
+        elif mode == "gripper":        # 2 motors: all four fingers, the whole thumb
+            out = [[j for x in fingers for j in x], thumb]
+        else:
+            return []
+        return [c for c in out if c]
+
+    @property
+    def finger_motors(self):
+        """Independent finger motors of this action mode (the wrist's motors are not counted)."""
+        hand = [k for k in self.channels("handle") if k not in ("arm_pos", "arm_rot", "wrist")]
+        n = sum(self.sizes[k] for k in hand)
+        return n - len(self.wrist) if "joints" in hand else n          # 'joints' includes the wrist joints
+
+    def _sync_curl(self):
+        """Group curls (used by 'grip' and the synergy channels) from where the finger targets are now."""
+        for g, names in self.groups.items():
+            c = [(self._target[n] - self.hj[n]["cfg"]["open"]) /
+                 (self.hj[n]["cfg"]["closed"] - self.hj[n]["cfg"]["open"] + 1e-9) for n in names]
+            if c:
+                self._curl[g] = float(np.clip(np.mean(c), 0, 1))
+
     # ---- task / action layout
     def channels(self, task=None):
         t = task or self.task
-        ch = list({"full": self.TASKS_FULL, "design": self.TASKS_DESIGN}.get(self.action_mode, self.TASKS)[t])
+        ch = list({"full": self.TASKS_FULL, "design": self.TASKS_DESIGN, "linked": self.TASKS_COUPLED,
+                   "fingers": self.TASKS_COUPLED, "gripper": self.TASKS_COUPLED}.get(self.action_mode, self.TASKS)[t])
         if t == "door" and getattr(self, "door_wrist", False) and "arm_rot" not in ch:
             # palm push: turning the arm and bending the wrist keep the palm flat on the swinging door
             ch = ch[:1] + ["arm_rot"] + ([] if "joints" in ch else ["wrist"]) + ch[1:]
@@ -755,6 +807,8 @@ class DoorEnv(gym.Env):
         """Change task (action set, observation, reward) WITHOUT touching the simulation - for chaining the
         three modular policies on one door: reach -> handle -> door."""
         self._set_spaces(task)
+        if self.grip_sync:
+            self._sync_curl()
         self.steps = 0
         self._grasp_run, self._arm_touch_steps = 0, 0
         self._palm_pushing, self._palm_lift = False, 0.0
@@ -776,6 +830,8 @@ class DoorEnv(gym.Env):
             d.act[:] = st["act"]
         d.mocap_pos[:], d.mocap_quat[:] = st["mocap_pos"], st["mocap_quat"]
         self._target, self._curl, self._wpos = dict(st["target"]), dict(st["curl"]), list(st["wpos"])
+        if self.grip_sync:
+            self._sync_curl()
         self._latched = st.get("latched", True)
         self._update_latch()
         mujoco.mj_forward(m, d)
@@ -1153,10 +1209,25 @@ class DoorEnv(gym.Env):
             elif name in ("index", "mrp", "thumb", "opp"):
                 self._curl[name] = float(np.clip(self._curl[name] + self.STEP_FRAC * float(x[0]), 0, 1))
                 self._set_curl(name, self._curl[name])
-            elif name == "grip":
+            elif name == "grip" and self.grip_sync:             # every finger joint moves from where it is
+                for g in ("index", "mrp", "thumb"):
+                    for jn in self.groups[g]:
+                        j = self.hj[jn]["cfg"]
+                        lo, hi = sorted((j["open"], j["closed"]))
+                        self._target[jn] = float(np.clip(self._target[jn] + self.STEP_FRAC * (j["closed"] - j["open"])
+                                                         * float(x[0]), lo, hi))
+                self._sync_curl()
+            elif name == "grip":                                # v1-v5 (old runs)
                 for g in ("index", "mrp", "thumb"):
                     self._curl[g] = float(np.clip(self._curl[g] + self.STEP_FRAC * float(x[0]), 0, 1))
                     self._set_curl(g, self._curl[g])
+            elif name == "cpl":                                 # coupled modes: one action per motor
+                for names, val in zip(self.couple, x):
+                    for jn in names:
+                        j = self.hj[jn]["cfg"]
+                        lo, hi = j["range"]
+                        span = (j["closed"] - j["open"]) if j["role"] == "flex" else (hi - lo)   # + = close
+                        self._target[jn] = float(np.clip(self._target[jn] + self.STEP_FRAC * span * float(val), lo, hi))
             elif name in ("index_j", "thumb_j", "mrp_j"):       # design mode
                 if name == "index_j":
                     pairs = [([jn], v) for jn, v in zip(self.groups["index"], x)]
@@ -1351,6 +1422,9 @@ def _close(env, amount):
         th = np.array([1.0 if env.hj[j]["cfg"]["role"] == "flex" else 0.0 for j in env.thumb_joints])
         return {"index_j": np.full(env.sizes["index_j"], amount), "thumb_j": th * amount,
                 "mrp_j": np.full(env.sizes["mrp_j"], amount)}
+    if "cpl" in names:                                              # coupled modes: every motor that bends fingers
+        flex = np.array([1.0 if all(env.hj[j]["cfg"]["role"] == "flex" for j in c) else 0.0 for c in env.couple])
+        return {"cpl": flex * amount}
     if "joints" in names:
         flex = np.array([1.0 if env.hj[j]["cfg"]["role"] == "flex" else 0.0 for j in env.joint_names])
         return {"joints": flex * amount}

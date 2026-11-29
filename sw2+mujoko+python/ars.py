@@ -16,6 +16,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import sys
 import time
 
 import numpy as np
@@ -114,7 +115,7 @@ def env_kwargs_from(args):
     kw = dict(task=args.task, hand_path=args.hand, door_path=args.door, action_mode=args.action_mode,
               randomize_physics=(args.condition == "random"), obs_noise=args.obs_noise,
               grasp_required=not getattr(args, "no_grasp", False), palm_push=not getattr(args, "no_palm_push", False),
-              door_wrist=not getattr(args, "no_door_wrist", False))
+              door_wrist=not getattr(args, "no_door_wrist", False), grip_sync=not getattr(args, "old_grip", False))
     starts = load_starts(getattr(args, "starts", None))
     if starts:
         kw.update(start_states=starts, start_mix=getattr(args, "start_mix", 0.5))
@@ -189,7 +190,15 @@ def train(args, log=print):
     pool = mp.Pool(args.workers, initializer=_init_worker, initargs=(kw,)) if args.workers > 1 else None
     if pool is None:
         _init_worker(kw)
-    run = (lambda jobs: pool.map(_rollout, jobs)) if pool else (lambda jobs: [_rollout(j) for j in jobs])
+    def run(jobs):
+        if pool is None:
+            return [_rollout(j) for j in jobs]
+        try:                                                # watchdog: a worker that died (e.g. out of memory)
+            return pool.map_async(_rollout, jobs).get(timeout=ROLLOUT_TIMEOUT)   # makes map() wait forever
+        except mp.TimeoutError:
+            pool.terminate()
+            raise RuntimeError(f"rollouts timed out after {ROLLOUT_TIMEOUT // 60} min - a worker probably died "
+                               f"(e.g. out of memory); the checkpoint is kept, rerun to continue")
 
     env_steps, t0, best = 0, time.time(), (-np.inf, -np.inf)
     seed_ctr = int(args.seed) * 1_000_000
@@ -245,6 +254,14 @@ def train(args, log=print):
                 best = (ev_succ, ev_ret)
                 pol.save(os.path.join(args.out, "best.npz"))
             save_checkpoint(args.out, pol, rng, it, env_steps, best, seed_ctr, time.time() - t0)
+            why = stop_requested()
+            if why and it < args.iters:                     # pause cleanly: everything up to here is saved
+                if pool:
+                    pool.terminate()
+                log_f.close()
+                log(f"[ars] paused at iteration {it} of {args.iters} ({why}) - checkpoint saved, "
+                    f"the same command continues from here")
+                sys.exit(PAUSED)
     if pool:
         pool.close()
         pool.join()
@@ -255,6 +272,20 @@ def train(args, log=print):
     if os.path.exists(os.path.join(args.out, "checkpoint.npz")):
         os.remove(os.path.join(args.out, "checkpoint.npz"))
     return pol
+
+
+ROLLOUT_TIMEOUT = 1800        # s: one batch of rollouts normally takes seconds; 30 min means a worker died
+PAUSED = 75                   # exit code: stopped on purpose at a checkpoint (run_all treats it as "paused")
+
+
+def stop_requested():
+    """A file STOP in the working folder (python run_all.py --stop), or the time given by --stop-at."""
+    if os.path.exists("STOP"):
+        return "STOP file"
+    t = os.environ.get("RUNALL_STOP_AT")
+    if t and time.time() >= float(t):
+        return "stop time reached"
+    return None
 
 
 def save_checkpoint(out, pol, rng, it, env_steps, best, seed_ctr, elapsed):
@@ -305,8 +336,11 @@ def add_args(ap):
     ap.add_argument("--task", choices=list(DoorEnv.TASKS), default="reach")
     ap.add_argument("--condition", choices=["fixed", "random"], default="fixed",
                     help="fixed = nominal door every episode, random = domain-randomized door physics")
-    ap.add_argument("--action-mode", choices=["synergy", "design", "full"], default="design",
-                    help="design = the planned hand (default), synergy = finger curls, full = every joint")
+    ap.add_argument("--action-mode", choices=list(DoorEnv.MODES), default="design",
+                    help="finger motors: full 16 (every joint), design 10 (the planned hand, default), linked 7, "
+                         "fingers 6, synergy 4, gripper 2")
+    ap.add_argument("--old-grip", action="store_true",
+                    help="v1-v5 door stage: 'grip' restarts from an open hand (lets go of the lever at the hand-over)")
     ap.add_argument("--obs-noise", type=float, default=0.0)
     ap.add_argument("--hand", default=DEFAULT_HAND)
     ap.add_argument("--door", default=DEFAULT_DOOR)

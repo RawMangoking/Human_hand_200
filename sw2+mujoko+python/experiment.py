@@ -53,14 +53,29 @@ def run_name(a):
     return f"{a.task}_{a.algo}_{a.condition}_{a.action_mode}{tag}_s{a.seed}"
 
 
+def make_env_flag(cfg, key, flag):
+    """A skill setting of a stored run: the key if recorded, else from its 'off' flag, else off (older runs)."""
+    if cfg.get(key) is not None:
+        return bool(cfg[key])
+    return (not cfg[flag]) if cfg.get(flag) is not None else False
+
+
 def make_env(cfg_or_args, **over):
     g = (lambda k, d=None: cfg_or_args.get(k, d)) if isinstance(cfg_or_args, dict) else \
         (lambda k, d=None: getattr(cfg_or_args, k, d))
-    kw = dict(task=g("task"), hand_path=g("hand", DEFAULT_HAND), door_path=g("door", DEFAULT_DOOR),
+    hand, door = g("hand", DEFAULT_HAND) or DEFAULT_HAND, g("door", DEFAULT_DOOR) or DEFAULT_DOOR
+    # a run trained on ANOTHER computer (e.g. a cloud server) stores that computer's paths: use this one's models
+    if not os.path.exists(hand) and os.path.exists(DEFAULT_HAND):
+        hand = DEFAULT_HAND
+    if not os.path.exists(door) and os.path.exists(DEFAULT_DOOR):
+        door = DEFAULT_DOOR
+    kw = dict(task=g("task"), hand_path=hand, door_path=door,
               action_mode=g("action_mode", "synergy"), obs_noise=g("obs_noise", 0.0),
               randomize_physics=(g("condition", "fixed") == "random"))
     # skills (v4): runs that do not record them were trained without them (v1-v3) and load that way
-    for key, flag in (("grasp_required", "no_grasp"), ("palm_push", "no_palm_push"), ("door_wrist", "no_door_wrist")):
+    # (grip_sync, v6: the same rule - a run without the key keeps the grip it was trained with)
+    for key, flag in (("grasp_required", "no_grasp"), ("palm_push", "no_palm_push"), ("door_wrist", "no_door_wrist"),
+                      ("grip_sync", "old_grip")):
         val = g(key, None)
         if val is None:
             val = (not g(flag)) if g(flag, None) is not None else False
@@ -153,15 +168,17 @@ def evaluate(policy, cfg, doors, episodes, seed0=100_000):
     env = make_env(cfg, randomize_physics=False, start_states=None)
     rows = []
     for label, phys in doors:
-        stats = dict(success=[], time=[], door_deg=[], handle=[], dist=[], ret=[])
+        stats = dict(success=[], time=[], door_deg=[], handle=[], dist=[], ret=[], grasp=[])
         for i in range(episodes):
             obs, _ = env.reset(seed=seed0 + i, options={"physics": phys})
-            done, ret = False, 0.0
+            done, ret, g_steps = False, 0.0, 0
             while not done:
                 act, _ = policy.predict(obs, deterministic=True)
                 obs, r, term, trunc, info = env.step(act)
                 ret += r
+                g_steps += bool(info.get("grasped", False))
                 done = term or trunc
+            stats["grasp"].append(g_steps / max(env.steps, 1))
             stats["success"].append(info["success"])
             stats["time"].append(env.steps * DT if info["success"] else np.nan)
             stats["door_deg"].append(info["door_deg"])
@@ -173,6 +190,7 @@ def evaluate(policy, cfg, doors, episodes, seed0=100_000):
                          time_s=float(np.nanmean(stats["time"])) if any(stats["success"]) else float("nan"),
                          final_door_deg=float(np.mean(stats["door_deg"])),
                          handle_frac=float(np.mean(stats["handle"])),
+                         grasped=float(np.mean(stats["grasp"])),
                          palm_to_handle_mm=1000 * float(np.mean(stats["dist"])),
                          mean_return=float(np.mean(stats["ret"]))))
     env.close()
@@ -212,7 +230,7 @@ def cmd_starts(a):
     from door_env import pick_scripted_variant, scripted_action
     env = DoorEnv(task=a.task, hand_path=a.hand, door_path=a.door, action_mode=a.action_mode,
                   randomize_physics=(a.condition == "random"), grasp_required=not a.no_grasp,
-                  palm_push=not a.no_palm_push, door_wrist=not a.no_door_wrist)
+                  palm_push=not a.no_palm_push, door_wrist=not a.no_door_wrist, grip_sync=not a.old_grip)
     if a.policy == "scripted":
         sc = pick_scripted_variant(env)
         print(f"[starts] hand-written policy, strategy '{env.scripted_variant}' ({sc})")
@@ -254,6 +272,7 @@ def cmd_chain(a):
         raise SystemExit("all three policies must use the same --action-mode")
     cfg = dict(pols["reach"][1])
     env = make_env(cfg, task="reach", randomize_physics=False, start_states=None)
+    env.grip_sync = bool(make_env_flag(pols["door"][1], "grip_sync", "old_grip"))   # as the DOOR policy was trained
     out_rows = []
     for set_name in (["nominal", "in_dist", "unseen"] if a.doors == "all" else [a.doors]):
         for label, phys in door_set(set_name):
@@ -405,6 +424,69 @@ def research_summary(runs_dir, groups):
     md += ("| actions | seeds | unseen success | env steps to 80 % eval success |\n|---|:-:|:-:|:-:|\n" + "\n".join(rows)
            + "\n") if rows else "(no handle runs for both action modes yet)\n"
 
+    # ---- actuation sweep: how many finger motors does the handle stage need?
+    md += ("\n## Actuation sweep - how few finger motors open unseen doors? (handle stage, randomized training; "
+           "'cloned' = started from the hand-written grip then fine-tuned, 'scratch' = no demonstration)\n\n")
+    motors = {"full": 16, "design": 10, "linked": 7, "fingers": 6, "synergy": 4, "gripper": 2}
+    what = {"full": "every joint", "design": "planned hand: index + thumb free, middle/ring/little together",
+            "linked": "planned hand + each finger's outer two joints on one motor",
+            "fingers": "one curl per finger, thumb curl + thumb base", "synergy": "index, middle/ring/little, thumb, "
+            "thumb base", "gripper": "all four fingers, thumb"}
+    sweep, best_by_init = [], {}
+    for mode in DoorEnv.MODES:
+        for init, keys in (("cloned", (mode, f"{mode}/sweep")), ("scratch", (f"{mode}/scratch",))):
+            runs_, un, nom, gr, doors = [], [], [], [], {}
+            for k in keys:
+                g = groups.get(("handle", "ars", "random", k))
+                if not g:
+                    continue
+                runs_ += g["runs"]
+                un += g["sets"].get("unseen", [])
+                nom += g["sets"].get("nominal", [])
+                gr += g.get("grasp", {}).get("unseen", [])
+                for dname, v in g.get("doors", {}).items():
+                    doors.setdefault(dname, []).extend(v)
+            if not runs_:
+                continue
+            to80 = []
+            for r in runs_:
+                p = os.path.join(r, "progress.csv")
+                if os.path.exists(p):
+                    prog = [x for x in csv.DictReader(open(p)) if x["eval_success"] not in ("", None)]
+                    hit = [int(x["env_steps"]) for x in prog if float(x["eval_success"]) >= 0.8]
+                    to80.append(hit[0] if hit else float("nan"))
+            pm = lambda v: f"{np.mean(v) * 100:.0f} ± {np.std(v) * 100:.0f} %" if v else "-"
+            sweep.append(f"| {mode} | {motors[mode]} | {what[mode]} | {init} | {len(runs_)} | {pm(nom)} | **{pm(un)}** | "
+                         f"{f'{np.mean(gr) * 100:.0f} %' if gr else '-'} | "
+                         + (f"{np.nanmean(to80) / 1000:.0f} k" if to80 and not np.all(np.isnan(to80)) else "not reached")
+                         + " |")
+            if un:
+                best_by_init.setdefault(init, []).append((mode, motors[mode], float(np.mean(un)),
+                                                          {d: float(np.mean(v)) for d, v in doors.items()}))
+    if sweep:
+        md += ("| scheme | finger motors | what moves together | start | seeds | nominal | unseen | grasped "
+               "(unseen) | env steps to 80 % |\n|---|:-:|---|---|:-:|:-:|:-:|:-:|:-:|\n" + "\n".join(sweep) + "\n")
+        for init, rows_ in best_by_init.items():
+            if len(rows_) < 2:
+                continue
+            top = max(rows_, key=lambda r: r[2])
+            # the cheapest scheme whose unseen success is not clearly below the best (bootstrap over the doors)
+            ok = []
+            for mode, n, mean, doors in rows_:
+                if mode == top[0] or not doors or not top[3]:
+                    ok.append((n, mode, mean, None))
+                    continue
+                m, lo, hi = _bootstrap_diff(doors, top[3])          # best minus this one
+                if lo <= 0:
+                    ok.append((n, mode, mean, (m, lo, hi)))
+            n, mode, mean, ci = min(ok)
+            md += (f"\n{init}: best is **{top[0]}** ({top[1]} motors, {top[2] * 100:.0f} % unseen). The fewest motors "
+                   f"not clearly worse than it: **{mode}** ({n} motors, {mean * 100:.0f} %"
+                   + (f"; best minus this = {ci[0] * 100:+.0f} points, 95 % interval [{ci[1] * 100:+.0f}, "
+                      f"{ci[2] * 100:+.0f}] over the unseen doors" if ci else "") + ").\n")
+    else:
+        md += "(no sweep runs yet:  python run_all.py --sweep ...)\n"
+
     # ---- Q2b: three chained policies vs one policy for everything
     md += ("\n## Q2b - three chained policies vs one policy for the whole sequence (randomized training; both "
            "cloned from the same hand-written controller with the same budget)\n\n")
@@ -443,6 +525,11 @@ def cmd_report(a):
             if os.path.exists(p):
                 rows = list(csv.DictReader(open(p)))
                 g["sets"].setdefault(s, []).append(np.mean([float(x["success_rate"]) for x in rows]))
+                if rows and rows[0].get("grasped") not in (None, ""):
+                    g.setdefault("grasp", {}).setdefault(s, []).append(np.mean([float(x["grasped"]) for x in rows]))
+                if s == "unseen":
+                    for x in rows:
+                        g.setdefault("doors", {}).setdefault(x["door"], []).append(float(x["success_rate"]))
     lines = ["| task | algo | training | actions | seeds | nominal | in-distribution | UNSEEN |",
              "|---|---|---|---|:-:|:-:|:-:|:-:|"]
     table = []
@@ -631,7 +718,8 @@ def main():
     st.add_argument("--policy", default="scripted", help="'scripted' or a run directory")
     st.add_argument("--episodes", type=int, default=200)
     st.add_argument("--condition", choices=["fixed", "random"], default="random")
-    st.add_argument("--action-mode", choices=["synergy", "design", "full"], default="design")
+    st.add_argument("--action-mode", choices=list(DoorEnv.MODES), default="design")
+    st.add_argument("--old-grip", action="store_true")
     st.add_argument("--no-grasp", action="store_true")
     st.add_argument("--no-palm-push", action="store_true")
     st.add_argument("--no-door-wrist", action="store_true")
