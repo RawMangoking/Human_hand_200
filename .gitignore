@@ -24,3 +24,6 @@ sw2+mujoko+python/STOP
 
 .venv/
 core-req.txt
+
+sw2+mujoko+python/trace_*.txt
+sw2+mujoko+python/env_test_report.json
