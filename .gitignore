@@ -21,3 +21,6 @@ sw2+mujoko+python/run_all.lock
 sw2+mujoko+python/STOP
 **/checkpoint*.npz
 **/__pycache__/
+
+.venv/
+core-req.txt
